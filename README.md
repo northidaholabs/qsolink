@@ -18,9 +18,10 @@ not affiliated with or endorsed by Synergenics.
 
 ## Status
 
-Early. The codec, packet formats and the two-station exchange are covered by tests. As of
-December 2026 neither client has completed a contact on the live network, so expect rough edges and
-please open an issue with what you find.
+Early. The codec, packet formats and the two-station exchange are covered by tests. In
+December 2026 the Mac client signed in to the live directory and passed audio both ways
+through the EchoLink echo server. The Linux client has not been on the live network yet.
+Expect rough edges, and please open an issue with what you find.
 
 ## Build and run on the Mac
 

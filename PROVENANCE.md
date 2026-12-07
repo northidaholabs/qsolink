@@ -46,5 +46,7 @@ nothing in this repository comes from it.
 | Linux window, list and map | Run on Fedora 43 with sample stations |
 | Linux microphone, speaker and keyring | Not yet verified |
 | Directory "not logged in" reply | A captured reply from a live server |
-| Directory sign-in and station list | Not yet verified on the live network |
-| A contact with another station | Not yet verified on the live network |
+| Directory sign-in and station list | Mac client on the live network, 7 December 2026 |
+| Audio both ways on the live network | Mac client through the echo test server, 7 December 2026 |
+| A contact with another operator | Not yet verified |
+| Linux client on the live network | Not yet verified |
