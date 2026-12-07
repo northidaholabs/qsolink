@@ -1,12 +1,15 @@
 # QSOLink
 
-A native Mac client for the EchoLink network, written in Swift. It signs in to the EchoLink
-directory, lists the stations that are on, connects to one, and passes voice and text chat.
-It can also show links and repeaters on a map.
+Native clients for the EchoLink network: one for the Mac, written in Swift, and one for Linux,
+written in Rust with GTK. Each signs in to the EchoLink directory, lists the stations that are
+on, connects to one, and passes voice and text chat. Each can also show links and repeaters on
+a map.
 
 <img src="docs/map.jpg" width="420" alt="QSOLink map view: repeaters and links around a home position, with counts, a band chart and the nearest stations underneath">
 
-The map view, with sample stations.
+<img src="docs/linux-map.jpg" width="420" alt="QSOLink on Linux: the same map view in a GTK window">
+
+The map view with sample stations, on the Mac and on Linux.
 
 You need an amateur radio licence and a callsign validated at [echolink.org](https://www.echolink.org).
 
@@ -16,10 +19,10 @@ not affiliated with or endorsed by Synergenics.
 ## Status
 
 Early. The codec, packet formats and the two-station exchange are covered by tests. As of
-December 2026 it has not completed a contact on the live network, so expect rough edges and
+December 2026 neither client has completed a contact on the live network, so expect rough edges and
 please open an issue with what you find.
 
-## Build and run
+## Build and run on the Mac
 
 Needs macOS 14 or later and Xcode 16 (Apple silicon or Intel).
 
@@ -33,6 +36,20 @@ To look at the window with sample stations and no sign-in:
     open --env QSOLINK_DEMO=1 build/QSOLink.app
 
 Use `QSOLINK_DEMO=connected` to see the in-contact screen.
+
+## Build and run on Linux
+
+Needs Rust 1.92 or later, GTK 4.12, libadwaita 1.4, libshumate, GStreamer and libsecret. On
+Fedora:
+
+    sudo dnf install cargo gcc gtk4-devel libadwaita-devel libshumate-devel \
+        gstreamer1-devel gstreamer1-plugins-base-devel libsecret-devel
+    cd linux
+    cargo run --release -p qsolink
+
+Run the protocol tests with `cargo test` in `linux`. They need no GTK.
+
+`QSOLINK_DEMO=1` and `QSOLINK_DEMO=connected` work the same way as on the Mac.
 
 ## Using it
 
@@ -48,14 +65,17 @@ nearest to you.
 ## Things to know
 
 - EchoLink is peer to peer over UDP ports 5198 and 5199. Most home routers pass the replies to
-  calls you place. If every call ends in "no answer", forward those two ports to your Mac.
+  calls you place. If every call ends in "no answer", forward those two ports to your computer.
+  On Linux, also allow them through the firewall.
 - The EchoLink directory protocol sends the password unencrypted. QSOLink stores it in your
-  Keychain and sends it only to the directory servers.
+  Keychain (Mac) or your login keyring (Linux) and sends it only to the directory servers.
 - Incoming calls are refused unless you turn on "Answer incoming calls" in your station details.
 - The microphone runs only while you are transmitting.
 - Station positions come from the public Link Status page at echolink.org. They are cached for
-  12 hours in `~/Library/Application Support/QSOLink/links.json`. Your own position is looked up
-  once from your Location text with Apple's geocoder.
+  12 hours (`~/Library/Application Support/QSOLink/links.json` on the Mac,
+  `~/.cache/qsolink/links.tsv` on Linux). Your own position is looked up once from your Location
+  text, with Apple's geocoder on the Mac and OpenStreetMap's Nominatim on Linux.
+- The Linux map uses OpenStreetMap tiles.
 - Not built yet: EchoLink proxy support, Speex audio, favorites.
 
 ## Layout
@@ -69,6 +89,9 @@ nearest to you.
 - `Sources/QSOLink` is the SwiftUI app.
 - `Sources/eltool` encodes and decodes raw GSM files, for checking the codec against other tools.
 - `Scripts/make-icon.swift` draws the icon; `Resources/AppIcon.icns` is its output.
+- `linux/echolink-core` is the same protocol as a Rust crate with no dependencies.
+- `linux/qsolink` is the GTK app.
+- `testdata` holds GSM vectors that both codecs must reproduce byte for byte.
 
 How the protocol knowledge was obtained is recorded in [PROVENANCE.md](PROVENANCE.md).
 

@@ -1,0 +1,9 @@
+[package]
+name = "echolink-core"
+description = "EchoLink protocol core: directory, control and audio packets, GSM 06.10 codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

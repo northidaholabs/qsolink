@@ -1,0 +1,18 @@
+[package]
+name = "qsolink"
+description = "QSOLink for Linux: a GTK client for the EchoLink network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+echolink-core = { path = "../echolink-core" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_4"] }
+shumate = { package = "libshumate", version = "0.8" }
+gst = { package = "gstreamer", version = "0.25" }
+gst-app = { package = "gstreamer-app", version = "0.25" }
+libsecret = "0.9"
+async-channel = "2"
+ureq = "2"
