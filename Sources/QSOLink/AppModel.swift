@@ -77,25 +77,31 @@ final class AppModel: ObservableObject {
     /// Sample data for looking at the window without signing in (QSOLINK_DEMO=1 or =connected).
     private func loadDemo(connected: Bool) {
         callsign = "N0CALL"
-        let rows: [(String, String, Station.Status, Int)] = [
+        // (callsign, place, status, node, latitude, longitude, MHz, tone); made-up stations.
+        let located: [(String, String, Station.Status, Int, Double, Double, Double, Double?)] = [
+            ("K7DEMO-R", "Moscow, ID", .online, 482113, 46.801, -116.868, 146.82, 103.5),
+            ("W7DEMO-R", "Lewiston, ID", .online, 390442, 46.458, -117.099, 444.9, 100.0),
+            ("N7DEMO-L", "Pullman, WA", .busy, 771204, 46.731, -117.179, 147.555, nil),
+            ("KD7DEMO-R", "Colfax, WA", .online, 615220, 46.880, -117.364, 146.74, 110.9),
+            ("AA7DEMO-L", "Potlatch, ID", .online, 248817, 46.922, -116.897, 446.05, 88.5),
+            ("KE7DEMO-R", "Deary, ID", .online, 730164, 46.800, -116.556, 53.35, 100.0),
+            ("WA7DEMO-R", "Orofino, ID", .busy, 559031, 46.479, -116.255, 147.02, 103.5),
+            ("NB7DEMO-L", "St. Maries, ID", .online, 804412, 47.314, -116.562, 223.94, nil),
+            ("W1DEMO-R", "Hartford, CT", .online, 123456, 41.764, -72.685, 145.45, 127.3),
+        ]
+        let others: [(String, String, Station.Status, Int)] = [
             ("*ECHOTEST*", "Conference Server", .online, 9999),
             ("*DEMO*", "Sample conference", .busy, 531091),
-            ("K7DEMO-R", "Moscow, ID 146.820", .online, 482113),
-            ("W7DEMO-R", "Lewiston, ID 444.900", .online, 390442),
-            ("N7DEMO-L", "Pullman, WA 147.555 simplex", .busy, 771204),
             ("VK3DEMO", "Melbourne, Australia", .online, 664531),
-            ("W1DEMO-R", "Newington, CT", .online, 123456),
         ]
-        stations = rows.map { Station(callsign: $0.0, description: $0.1, status: $0.2, time: "07:00", nodeID: $0.3, ip: "192.0.2.1") }
+        stations = others.map { Station(callsign: $0.0, description: $0.1, status: $0.2, time: "07:00", nodeID: $0.3, ip: "192.0.2.1") }
+            + located.map { Station(callsign: $0.0, description: "\($0.1) \(String(format: "%.3f", $0.6))", status: $0.2, time: "07:00", nodeID: $0.3, ip: "192.0.2.1") }
         phase = .ready
         home = CLLocationCoordinate2D(latitude: 46.7324, longitude: -117.0002)
-        let demoLinks = [
-            LinkInfo(callsign: "K7DEMO-R", nodeID: 482113, latitude: 46.681, longitude: -116.972, grid: "DN16mq", place: "Moscow, ID", frequencyMHz: 146.82, toneHz: 103.5, powerW: 50, haatM: 320, antenna: "6dB omni"),
-            LinkInfo(callsign: "W7DEMO-R", nodeID: 390442, latitude: 46.458, longitude: -117.099, grid: "DN16kk", place: "Lewiston, ID", frequencyMHz: 444.9, toneHz: 100.0, powerW: 25, haatM: 410, antenna: "6dB omni"),
-            LinkInfo(callsign: "N7DEMO-L", nodeID: 771204, latitude: 46.731, longitude: -117.179, grid: "DN16jr", place: "Pullman, WA", frequencyMHz: 147.555, antenna: "3dB omni"),
-            LinkInfo(callsign: "W1DEMO-R", nodeID: 123456, latitude: 41.714, longitude: -72.727, grid: "FN31pr", place: "Newington, CT", frequencyMHz: 145.45, toneHz: 127.3, powerW: 50, haatM: 30, antenna: "6dB omni"),
-        ]
-        links = Dictionary(uniqueKeysWithValues: demoLinks.map { ($0.callsign, $0) })
+        links = Dictionary(uniqueKeysWithValues: located.map {
+            ($0.0, LinkInfo(callsign: $0.0, nodeID: $0.3, latitude: $0.4, longitude: $0.5, place: $0.1,
+                            frequencyMHz: $0.6, toneHz: $0.7, powerW: 50, haatM: 300, antenna: "6dB omni"))
+        })
         if connected {
             session = .connected
             remoteCallsign = "K7DEMO-R"

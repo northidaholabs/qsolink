@@ -4,6 +4,10 @@ A native Mac client for the EchoLink network, written in Swift. It signs in to t
 directory, lists the stations that are on, connects to one, and passes voice and text chat.
 It can also show links and repeaters on a map.
 
+<img src="docs/map.jpg" width="420" alt="QSOLink map view: repeaters and links around a home position, with counts, a band chart and the nearest stations underneath">
+
+The map view, with sample stations.
+
 You need an amateur radio licence and a callsign validated at [echolink.org](https://www.echolink.org).
 
 EchoLink is a registered trademark of Synergenics, LLC. QSOLink is an independent client. It is
