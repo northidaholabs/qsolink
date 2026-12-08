@@ -10,9 +10,10 @@ mod scan;
 
 use echolink_core::activity::summarize;
 use echolink_core::directory::{DirectoryClient, DirectoryError, Kind, Station, Status};
-use scan::{Filter, Snapshot};
+use echolink_core::linkstatus::{self, LinkInfo};
+use scan::{Filter, Region, Snapshot, Sort};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -97,6 +98,57 @@ fn current_list() -> Result<List, String> {
     }
 }
 
+// MARK: station positions, from the public Link Status page, kept for 12 hours
+
+const LINKS_MAX_AGE_SECONDS: u64 = 12 * 3600;
+const USER_AGENT: &str = "QSOLink/0.1 (+https://github.com/northidaholabs/qsolink)";
+
+fn http_get(url: &str) -> Result<String, String> {
+    ureq::get(url)
+        .set("User-Agent", USER_AGENT)
+        .timeout(std::time::Duration::from_secs(30))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())
+}
+
+fn fetch_links() -> Result<Vec<LinkInfo>, String> {
+    let first = http_get(&linkstatus::page_url(0))?;
+    let mut by_call: HashMap<String, LinkInfo> = linkstatus::parse(&first).into_iter().map(|l| (l.callsign.clone(), l)).collect();
+    for offset in linkstatus::offsets(&first).into_iter().take(40) {
+        by_call.extend(linkstatus::parse(&http_get(&linkstatus::page_url(offset))?).into_iter().map(|l| (l.callsign.clone(), l)));
+    }
+    let mut links: Vec<LinkInfo> = by_call.into_values().collect();
+    links.sort_by(|a, b| a.callsign.cmp(&b.callsign));
+    Ok(links)
+}
+
+/// Positions by callsign, and a note if they could not be brought up to date.
+fn current_links() -> Result<(HashMap<String, LinkInfo>, Option<String>), String> {
+    let path = cache_dir().join("links.tsv");
+    let cached = linkstatus::from_tsv(&std::fs::read_to_string(&path).unwrap_or_default());
+    let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok()).map(|d| d.as_secs());
+    let index = |links: Vec<LinkInfo>| links.into_iter().map(|l| (l.callsign.clone(), l)).collect();
+    if !cached.is_empty() && age.is_some_and(|a| a < LINKS_MAX_AGE_SECONDS) {
+        return Ok((index(cached), None));
+    }
+    match fetch_links() {
+        Ok(links) if !links.is_empty() => {
+            let _ = std::fs::write(&path, linkstatus::to_tsv(&links));
+            Ok((index(links), None))
+        }
+        outcome => {
+            let why = outcome.err().unwrap_or_else(|| "the page had no stations".into());
+            if cached.is_empty() {
+                Err(format!("Could not load station positions from echolink.org: {why}"))
+            } else {
+                Ok((index(cached), Some(format!("Could not refresh station positions ({why}). Using an older copy."))))
+            }
+        }
+    }
+}
+
 // MARK: the watch baseline
 
 fn save_baseline(taken: u64, snapshot: &Snapshot) {
@@ -126,7 +178,33 @@ fn load_baseline() -> Option<(u64, Snapshot)> {
 
 // MARK: tools
 
-fn filter_from(args: &Value) -> Result<Filter, String> {
+/// The region asked for, if any, and a note about how fresh the positions are.
+fn region_from(args: &Value) -> Result<(Option<Region>, Option<String>), String> {
+    let place = args["place"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    let near = match (args["latitude"].as_f64(), args["longitude"].as_f64()) {
+        (Some(lat), Some(lon)) if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {
+            Some(((lat, lon), args["radius_km"].as_f64().unwrap_or(100.0).clamp(1.0, 20_000.0)))
+        }
+        (None, None) => None,
+        _ => return Err("Give both latitude and longitude, in decimal degrees.".into()),
+    };
+    if place.is_none() && near.is_none() {
+        return Ok((None, None));
+    }
+    let (links, note) = current_links()?;
+    Ok((Some(Region { near, place, links }), note))
+}
+
+fn sort_from(args: &Value) -> Result<Sort, String> {
+    match args["sort"].as_str().unwrap_or("activity") {
+        "activity" | "" => Ok(Sort::Activity),
+        "distance" if args["latitude"].is_number() => Ok(Sort::Distance),
+        "distance" => Err("Sorting by distance needs a latitude and longitude.".into()),
+        other => Err(format!("Unknown sort \"{other}\". Use activity or distance.")),
+    }
+}
+
+fn filter_from(args: &Value) -> Result<(Filter, Option<String>), String> {
     let kind = match args["kind"].as_str().unwrap_or("any") {
         "any" | "" => None,
         "conference" => Some(Kind::Conference),
@@ -136,7 +214,8 @@ fn filter_from(args: &Value) -> Result<Filter, String> {
         other => return Err(format!("Unknown kind \"{other}\". Use any, conference, repeater, link or user.")),
     };
     let callsigns = args["callsigns"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(|c| c.trim().to_uppercase()).filter(|c| !c.is_empty()).collect()).unwrap_or_default();
-    Ok(Filter { kind, search: args["search"].as_str().unwrap_or("").trim().to_lowercase(), callsigns })
+    let (region, note) = region_from(args)?;
+    Ok((Filter { kind, search: args["search"].as_str().unwrap_or("").trim().to_lowercase(), callsigns, region }, note))
 }
 
 fn limit_from(args: &Value) -> usize {
@@ -144,19 +223,20 @@ fn limit_from(args: &Value) -> usize {
 }
 
 fn tool_scan(args: &Value) -> Result<String, String> {
-    let filter = filter_from(args)?;
+    let (filter, positions_note) = filter_from(args)?;
+    let sort = sort_from(args)?;
     let list = current_list()?;
     let summary = summarize(&list.stations);
     let min_count = args["min_count"].as_u64().unwrap_or(1) as u32;
-    let mut text = scan::render_scan(&list.stations, &summary, &filter, min_count, limit_from(args), now().saturating_sub(list.taken));
-    if let Some(note) = list.note {
+    let mut text = scan::render_scan(&list.stations, &summary, &filter, min_count, limit_from(args), sort, now().saturating_sub(list.taken));
+    for note in [list.note, positions_note].into_iter().flatten() {
         text.push_str(&format!("\n{note}\n"));
     }
     Ok(text)
 }
 
 fn tool_scan_watch(args: &Value) -> Result<String, String> {
-    let filter = filter_from(args)?;
+    let (filter, positions_note) = filter_from(args)?;
     let list = current_list()?;
     let current = scan::snapshot(&summarize(&list.stations));
     let baseline = if args["reset"].as_bool().unwrap_or(false) { None } else { load_baseline() };
@@ -173,7 +253,7 @@ fn tool_scan_watch(args: &Value) -> Result<String, String> {
     }
     let all = scan::changes(&before, &current);
     let mut text = scan::render_changes(&all, &list.stations, &filter, limit_from(args), list.taken - since);
-    if let Some(note) = list.note {
+    for note in [list.note, positions_note].into_iter().flatten() {
         text.push_str(&format!("\n{note}\n"));
     }
     save_baseline(list.taken, &current);
@@ -193,22 +273,27 @@ fn tool_list() -> Value {
         "kind": { "type": "string", "enum": ["any", "conference", "repeater", "link", "user"], "description": "Only this kind of station. Default any." },
         "search": { "type": "string", "description": "Text to find in the callsign or description, such as a place or a net name." },
         "callsigns": { "type": "array", "items": { "type": "string" }, "description": "Only these stations. Conference names work with or without the stars." },
+        "place": { "type": "string", "description": "Only links and repeaters in this place, by their published location: a US state (\"Idaho\" or \"ID\"), a country (\"Japan\"), or a city (\"Moscow\" or \"Moscow, ID\"). Conferences and plain users publish no location and are left out." },
+        "latitude": { "type": "number", "description": "With longitude: only links and repeaters within radius_km of this point, in decimal degrees. Supply the coordinates of the place the person names." },
+        "longitude": { "type": "number", "description": "Decimal degrees, negative for west." },
+        "radius_km": { "type": "number", "description": "Radius around latitude and longitude. Default 100 km (62 miles)." },
         "limit": { "type": "integer", "description": "Most rows to return. Default 20." }
     });
     let mut scan_props = set.clone();
     scan_props["min_count"] = json!({ "type": "integer", "description": "Smallest head count to include. Default 1. Use 0 to include stations marked busy with nobody listed." });
+    scan_props["sort"] = json!({ "type": "string", "enum": ["activity", "distance"], "description": "Rank by head count (default) or by distance from latitude and longitude." });
     let mut watch_props = set;
     watch_props["reset"] = json!({ "type": "boolean", "description": "Forget the earlier look and start the watch again from now." });
     json!([
         {
             "name": "scan",
-            "description": "Scan the EchoLink station list for activity: which conferences, repeaters and links have stations connected right now, ranked by head count, with the callsigns connected to each. Read-only. Shows presence, not audio: it cannot tell whether anyone is talking. Needs a signed-in EchoLink client (QSOLink) open on the same network. The list is refreshed at most every 3 minutes.",
+            "description": "Scan the EchoLink station list for activity: which conferences, repeaters and links have stations connected right now, ranked by head count, with the callsigns connected to each. Can be limited to a region with place, or with latitude, longitude and radius_km; a region scan also lists local links and repeaters that are themselves in a contact, with their frequency and distance. Read-only. Shows presence, not audio: it cannot tell whether anyone is talking. Needs a signed-in EchoLink client (QSOLink) open on the same network. The list is refreshed at most every 3 minutes.",
             "inputSchema": { "type": "object", "properties": scan_props },
             "annotations": { "readOnlyHint": true, "openWorldHint": true }
         },
         {
             "name": "scan_watch",
-            "description": "Report what changed on EchoLink since the last time this was asked: stations that picked up or lost connections, and who joined or left each. The first call starts the watch; later calls compare against the previous one. Read-only. Calls less than 3 minutes apart see the same list.",
+            "description": "Report what changed on EchoLink since the last time this was asked: stations that picked up or lost connections, and who joined or left each. With a region (place, or latitude, longitude and radius_km) it also reports local stations joining or leaving something elsewhere. The first call starts the watch; later calls compare against the previous one. Read-only. Calls less than 3 minutes apart see the same list.",
             "inputSchema": { "type": "object", "properties": watch_props },
             "annotations": { "readOnlyHint": true, "openWorldHint": true }
         }

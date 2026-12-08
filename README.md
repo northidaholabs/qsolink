@@ -60,12 +60,17 @@ happening on the network. It builds on macOS and Linux and has two tools:
 - `scan`: which conferences, repeaters and links have stations connected right now, ranked by
   head count, with the callsigns on each. It can be narrowed by kind, by text, or to a list of
   stations.
+- Both tools take a region: a place ("Idaho", "Japan", "Moscow, ID"), or a point and a radius.
+  A region scan covers links and repeaters, since only they publish a position. It also lists
+  local stations that are themselves in a contact, with frequency, tone and distance.
 - `scan_watch`: what changed since the last time it was asked, with who joined and who left.
 
 It is read-only. It never signs in, connects or transmits, and it does not ask for your
 password. The directory only gives the station list to a network that a signed-in client is on,
 so open QSOLink first. It shows who is connected, not whether anyone is talking. The list is
 fetched at most once every 3 minutes.
+Positions come from the public Link Status page and are kept for 12 hours in
+`~/.cache/qsolink`.
 
     cd linux
     cargo build --release -p qsolink-mcp

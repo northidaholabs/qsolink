@@ -1,8 +1,104 @@
 //! The scan itself: filter, rank, and compare. No I/O here.
 
-use echolink_core::activity::{Activity, Summary};
+use echolink_core::activity::{connected_to, Activity, Summary, Target};
 use echolink_core::directory::{Kind, Station};
-use std::collections::{BTreeMap, BTreeSet};
+use echolink_core::linkstatus::{distance_m, LinkInfo};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// A part of the world, by distance from a point, by place name, or both. Only links and
+/// repeaters publish a position, so a region never contains conferences or plain users.
+#[derive(Debug, Default, Clone)]
+pub struct Region {
+    /// Centre (latitude, longitude) and radius in kilometres.
+    pub near: Option<((f64, f64), f64)>,
+    pub place: Option<String>,
+    pub links: HashMap<String, LinkInfo>,
+}
+
+impl Region {
+    /// The station's position record and its distance from the centre, if it is in the region.
+    pub fn find(&self, callsign: &str) -> Option<(&LinkInfo, Option<f64>)> {
+        let link = self.links.get(callsign)?;
+        if let Some(place) = &self.place {
+            if !place_matches(&link.place, place) {
+                return None;
+            }
+        }
+        match self.near {
+            Some((centre, radius)) => {
+                let km = distance_m(centre, (link.latitude, link.longitude)) / 1000.0;
+                (km <= radius).then_some((link, Some(km)))
+            }
+            None => Some((link, None)),
+        }
+    }
+}
+
+const STATES: [(&str, &str); 51] = [
+    ("alabama", "al"), ("alaska", "ak"), ("arizona", "az"), ("arkansas", "ar"), ("california", "ca"), ("colorado", "co"),
+    ("connecticut", "ct"), ("delaware", "de"), ("district of columbia", "dc"), ("florida", "fl"), ("georgia", "ga"),
+    ("hawaii", "hi"), ("idaho", "id"), ("illinois", "il"), ("indiana", "in"), ("iowa", "ia"), ("kansas", "ks"),
+    ("kentucky", "ky"), ("louisiana", "la"), ("maine", "me"), ("maryland", "md"), ("massachusetts", "ma"),
+    ("michigan", "mi"), ("minnesota", "mn"), ("mississippi", "ms"), ("missouri", "mo"), ("montana", "mt"),
+    ("nebraska", "ne"), ("nevada", "nv"), ("new hampshire", "nh"), ("new jersey", "nj"), ("new mexico", "nm"),
+    ("new york", "ny"), ("north carolina", "nc"), ("north dakota", "nd"), ("ohio", "oh"), ("oklahoma", "ok"),
+    ("oregon", "or"), ("pennsylvania", "pa"), ("rhode island", "ri"), ("south carolina", "sc"), ("south dakota", "sd"),
+    ("tennessee", "tn"), ("texas", "tx"), ("utah", "ut"), ("vermont", "vt"), ("virginia", "va"), ("washington", "wa"),
+    ("west virginia", "wv"), ("wisconsin", "wi"), ("wyoming", "wy"),
+];
+
+/// Published places read "City, ST" in the United States and "City, Country" elsewhere. A query
+/// matches a whole part ("ID", "Idaho", "Japan", "Moscow"), the whole place, or a word of four
+/// letters or more. Two-letter text never matches inside a longer word.
+pub fn place_matches(place: &str, query: &str) -> bool {
+    let place = place.trim().to_lowercase();
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let code = STATES.iter().find(|(name, _)| *name == query).map(|(_, code)| *code);
+    let squash = |s: &str| s.split(',').map(str::trim).collect::<Vec<_>>().join(",");
+    if squash(&place) == squash(&query) || place.split(',').map(str::trim).any(|part| part == query || Some(part) == code) {
+        return true;
+    }
+    query.chars().count() >= 4
+        && place.match_indices(&query).any(|(at, _)| {
+            let before = place[..at].chars().next_back().map_or(true, |c| !c.is_alphanumeric());
+            let after = place[at + query.len()..].chars().next().map_or(true, |c| !c.is_alphanumeric());
+            before && after
+        })
+}
+
+pub fn distance_words(km: f64) -> String {
+    let miles = km / 1.609_344;
+    if miles < 10.0 {
+        format!("{miles:.1} mi ({km:.1} km)")
+    } else {
+        format!("{miles:.0} mi ({km:.0} km)")
+    }
+}
+
+fn where_line(link: &LinkInfo, km: Option<f64>) -> String {
+    let mut parts = vec![link.place.trim().to_string()];
+    if let Some(mhz) = link.frequency_mhz {
+        parts.push(match link.tone_hz {
+            Some(tone) => format!("{mhz:.3} MHz, tone {tone:.1}"),
+            None => format!("{mhz:.3} MHz"),
+        });
+    }
+    if let Some(km) = km {
+        parts.push(distance_words(km));
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" · ")
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Activity,
+    Distance,
+}
 
 /// Which stations a scan covers.
 #[derive(Debug, Default, Clone)]
@@ -12,6 +108,7 @@ pub struct Filter {
     pub search: String,
     /// Upper-case callsigns, with or without the stars conferences carry.
     pub callsigns: Vec<String>,
+    pub region: Option<Region>,
 }
 
 impl Filter {
@@ -27,6 +124,7 @@ impl Filter {
     pub fn matches(&self, station: &Station) -> bool {
         self.kind.map_or(true, |k| station.kind() == k)
             && self.wants_callsign(&station.callsign)
+            && self.region.as_ref().map_or(true, |r| r.find(&station.callsign).is_some())
             && (self.search.is_empty()
                 || station.callsign.to_lowercase().contains(&self.search)
                 || station.description.to_lowercase().contains(&self.search))
@@ -70,34 +168,79 @@ fn head_count(activity: &Activity) -> String {
 }
 
 /// The ranked scan, as text for a person to read.
-pub fn render_scan(stations: &[Station], summary: &Summary, filter: &Filter, min_count: u32, limit: usize, age: u64) -> String {
+pub fn render_scan(stations: &[Station], summary: &Summary, filter: &Filter, min_count: u32, limit: usize, sort: Sort, age: u64) -> String {
     let occupied = summary.active.iter().filter(|a| a.count() > 0).count();
     let mut out = format!("Station list from {}: {} stations on, {} with someone connected.\n", age_words(age), stations.len(), occupied);
-    let hits: Vec<&Activity> = summary.active.iter().filter(|a| filter.matches(&a.station) && a.count() >= min_count).collect();
-    if hits.is_empty() && !filter.named() {
+    let by_call: HashMap<&str, &Activity> = summary.active.iter().map(|a| (a.station.callsign.as_str(), a)).collect();
+    let region = filter.region.as_ref();
+
+    struct Row<'a> {
+        station: &'a Station,
+        activity: Option<&'a Activity>,
+        /// What this station is itself connected to.
+        own: Option<String>,
+        place: Option<(&'a LinkInfo, Option<f64>)>,
+    }
+    let count = |r: &Row| r.activity.map_or(0, |a| a.count());
+    let in_set: Vec<&Station> = stations.iter().filter(|s| filter.matches(s)).collect();
+    let mut rows: Vec<Row> = in_set
+        .iter()
+        .map(|&station| Row {
+            station,
+            activity: by_call.get(station.callsign.as_str()).copied(),
+            own: match connected_to(&station.description) {
+                Some(Target::Station { name, .. }) => Some(name),
+                Some(Target::Irlp(number)) => Some(format!("IRLP {number}")),
+                None => None,
+            },
+            place: region.and_then(|r| r.find(&station.callsign)),
+        })
+        // In a region, a local station sitting in a conference counts as active too.
+        .filter(|r| (r.activity.is_some() && count(r) >= min_count) || (region.is_some() && r.own.is_some()))
+        .collect();
+    let km = |r: &Row| r.place.and_then(|p| p.1).unwrap_or(f64::MAX);
+    rows.sort_by(|a, b| {
+        let by_distance = km(a).total_cmp(&km(b));
+        let by_count = count(b).cmp(&count(a));
+        match sort {
+            Sort::Activity => by_count.then(by_distance),
+            Sort::Distance => by_distance.then(by_count),
+        }
+        .then_with(|| a.station.callsign.cmp(&b.station.callsign))
+    });
+
+    if region.is_some() {
+        out.push_str(&format!("{} stations with a published position are in this area, {} of them active.\n", in_set.len(), rows.len()));
+    } else if rows.is_empty() && !filter.named() {
         out.push_str("Nothing in this set has anyone connected right now.\n");
     }
-    for activity in hits.iter().take(limit) {
-        let s = &activity.station;
-        out.push_str(&format!("\n{}  {}  ({}, node {})", head_count(activity), s.callsign, kind_word(s.kind()), s.node_id));
-        if activity.busy() {
+    for row in rows.iter().take(limit) {
+        let s = row.station;
+        let head = row.activity.map_or("0".to_string(), head_count);
+        out.push_str(&format!("\n{head}  {}  ({}, node {})", s.callsign, kind_word(s.kind()), s.node_id));
+        if row.activity.is_some_and(|a| a.busy()) {
             out.push_str("  busy");
         }
-        if !s.description.is_empty() {
-            out.push_str(&format!("\n    {}", s.description.trim()));
+        if let Some((link, km)) = row.place {
+            out.push_str(&format!("\n    {}", where_line(link, km)));
         }
-        if !activity.members.is_empty() {
+        match &row.own {
+            Some(target) => out.push_str(&format!("\n    in a contact with {target}")),
+            None if !s.description.trim().is_empty() => out.push_str(&format!("\n    {}", s.description.trim())),
+            None => {}
+        }
+        if let Some(activity) = row.activity.filter(|a| !a.members.is_empty()) {
             out.push_str(&format!("\n    connected: {}", name_list(&activity.members, 8)));
         }
         out.push('\n');
     }
-    if hits.len() > limit {
-        out.push_str(&format!("\n{} more not shown.\n", hits.len() - limit));
+    if rows.len() > limit {
+        out.push_str(&format!("\n{} more not shown.\n", rows.len() - limit));
     }
     if filter.named() {
         // Stations asked for by name get an answer even when nobody is on them.
-        for station in stations.iter().filter(|s| filter.matches(s)) {
-            if !hits.iter().any(|a| a.station.callsign == station.callsign) {
+        for station in &in_set {
+            if !rows.iter().any(|r| r.station.callsign == station.callsign) {
                 out.push_str(&format!("\n0  {}  ({}, node {})  quiet\n    {}\n", station.callsign, kind_word(station.kind()), station.node_id, station.description.trim()));
             }
         }
@@ -108,7 +251,7 @@ pub fn render_scan(stations: &[Station], summary: &Summary, filter: &Filter, min
             }
         }
     }
-    if filter.kind.is_none() && filter.search.is_empty() && !filter.named() && !summary.irlp.is_empty() {
+    if filter.kind.is_none() && filter.search.is_empty() && !filter.named() && region.is_none() && !summary.irlp.is_empty() {
         let total: usize = summary.irlp.values().map(Vec::len).sum();
         out.push_str(&format!("\nAlso {total} stations bridged to {} IRLP nodes.\n", summary.irlp.len()));
     }
@@ -159,7 +302,20 @@ pub fn render_changes(all: &[Change], stations: &[Station], filter: &Filter, lim
         // Gone from the list entirely: only the callsign is left to match on.
         None => filter.matches(&Station { callsign: c.callsign.clone(), description: String::new(), status: echolink_core::directory::Status::Unknown, time: String::new(), node_id: 0, ip: String::new() }),
     };
-    let hits: Vec<&Change> = all.iter().filter(|c| wanted(c)).collect();
+    // In a region, a local station joining or leaving something elsewhere is news too.
+    let local = |callsign: &String| filter.region.as_ref().is_some_and(|r| r.find(callsign).is_some());
+    let narrowed: Vec<Change> = all
+        .iter()
+        .filter_map(|c| {
+            if wanted(c) {
+                return Some(Change { callsign: c.callsign.clone(), before: c.before, after: c.after, joined: c.joined.clone(), left: c.left.clone() });
+            }
+            let joined: Vec<String> = c.joined.iter().filter(|m| local(m)).cloned().collect();
+            let left: Vec<String> = c.left.iter().filter(|m| local(m)).cloned().collect();
+            (!joined.is_empty() || !left.is_empty()).then(|| Change { callsign: c.callsign.clone(), before: c.before, after: c.after, joined, left })
+        })
+        .collect();
+    let hits: Vec<&Change> = narrowed.iter().collect();
     let minutes = (span + 30) / 60;
     if hits.is_empty() {
         return format!("No change in this set over the last {minutes} minutes.\n");
@@ -208,20 +364,78 @@ mod tests {
     fn scan_ranks_and_filters() {
         let stations = listing(&[("N7DEMO-L", "In Conference *DEMO*"), ("N0CALL", "In Conference K7DEMO-R")]);
         let summary = summarize(&stations);
-        let text = render_scan(&stations, &summary, &Filter::default(), 1, 20, 120);
+        let text = render_scan(&stations, &summary, &Filter::default(), 1, 20, Sort::Activity, 120);
         assert!(text.contains("5 stations on, 2 with someone connected"));
         assert!(text.find("3/100  *DEMO*").unwrap() < text.find("1  K7DEMO-R").unwrap());
         assert!(text.contains("connected: N7DEMO-L"));
 
         let repeaters = Filter { kind: Some(Kind::Repeater), ..Filter::default() };
-        let text = render_scan(&stations, &summary, &repeaters, 1, 20, 0);
+        let text = render_scan(&stations, &summary, &repeaters, 1, 20, Sort::Activity, 0);
         assert!(text.contains("K7DEMO-R") && !text.contains("3/100"));
 
         let named = Filter { callsigns: vec!["DEMO".into(), "W7DEMO-R".into(), "ZZ9DEMO".into()], ..Filter::default() };
-        let text = render_scan(&stations, &summary, &named, 1, 20, 0);
+        let text = render_scan(&stations, &summary, &named, 1, 20, Sort::Activity, 0);
         assert!(text.contains("3/100  *DEMO*"));
         assert!(text.contains("0  W7DEMO-R") && text.contains("quiet"));
         assert!(text.contains("ZZ9DEMO is not in the list"));
+    }
+
+    fn link(callsign: &str, place: &str, latitude: f64, longitude: f64) -> (String, LinkInfo) {
+        (callsign.to_string(), LinkInfo { callsign: callsign.into(), node_id: 42, latitude, longitude, grid: String::new(), place: place.into(), frequency_mhz: Some(146.82), tone_hz: Some(103.5), power_w: None, haat_m: None, antenna: String::new() })
+    }
+
+    fn region() -> Region {
+        Region {
+            near: None,
+            place: None,
+            links: [link("K7DEMO-R", "Moscow, ID", 46.801, -116.868), link("W7DEMO-R", "Lewiston, ID", 46.458, -117.099), link("W1DEMO-R", "Hartford, CT", 41.764, -72.685), link("G0DEMO-L", "West Midlands, United Kingdom", 52.5, -1.9)].into(),
+        }
+    }
+
+    #[test]
+    fn places_match_whole_parts() {
+        assert!(place_matches("Moscow, ID", "ID"));
+        assert!(place_matches("Moscow, ID", "idaho"));
+        assert!(place_matches("Moscow, ID", "moscow"));
+        assert!(place_matches("Moscow, ID", "Moscow,ID"));
+        assert!(!place_matches("West Midlands, United Kingdom", "id"));
+        assert!(!place_matches("West Midlands, United Kingdom", "idaho"));
+        assert!(place_matches("West Midlands, United Kingdom", "midlands"));
+        assert!(place_matches("West Midlands, United Kingdom", "united kingdom"));
+        assert!(!place_matches("Kingdom City, MO", "king"));
+    }
+
+    #[test]
+    fn regions_filter_by_place_and_distance() {
+        let stations = listing(&[("N0CALL", "In Conference K7DEMO-R"), ("W1DEMO-R", "In Conference *DEMO*"), ("G0DEMO-L", "In Conference *DEMO*")]);
+        let mut stations = stations;
+        stations[2] = station("W7DEMO-R", "In Conference *DEMO*");
+        let summary = summarize(&stations);
+
+        let idaho = Filter { region: Some(Region { place: Some("Idaho".into()), ..region() }), ..Filter::default() };
+        let text = render_scan(&stations, &summary, &idaho, 1, 20, Sort::Activity, 0);
+        assert!(text.contains("2 stations with a published position are in this area, 2 of them active"));
+        assert!(text.contains("1  K7DEMO-R") && text.contains("Moscow, ID · 146.820 MHz, tone 103.5"));
+        assert!(text.contains("0  W7DEMO-R") && text.contains("in a contact with *DEMO*"));
+        assert!(!text.contains("W1DEMO-R") && !text.contains("G0DEMO-L") && !text.contains("3/100"));
+
+        // 60 km around Pullman, WA takes in both Idaho stations and nothing else; nearest first.
+        let near = Filter { region: Some(Region { near: Some(((46.73, -117.18), 60.0)), ..region() }), ..Filter::default() };
+        let text = render_scan(&stations, &summary, &near, 1, 20, Sort::Distance, 0);
+        assert!(text.find("K7DEMO-R").unwrap() < text.find("W7DEMO-R").unwrap());
+        assert!(text.contains("16 mi (25 km)") && !text.contains("W1DEMO-R"));
+    }
+
+    #[test]
+    fn watch_in_a_region_follows_local_stations() {
+        let before = listing(&[]);
+        let after = listing(&[("N7DEMO-L", "In Conference *DEMO*")]);
+        let mut after = after;
+        after[2] = station("W7DEMO-R", "In Conference *DEMO*");
+        let all = changes(&snapshot(&summarize(&before)), &snapshot(&summarize(&after)));
+        let idaho = Filter { region: Some(Region { place: Some("ID".into()), ..region() }), ..Filter::default() };
+        let text = render_changes(&all, &after, &idaho, 20, 300);
+        assert!(text.contains("*DEMO*") && text.contains("joined: W7DEMO-R") && !text.contains("N7DEMO-L"), "{text}");
     }
 
     #[test]

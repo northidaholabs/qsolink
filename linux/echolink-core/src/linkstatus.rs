@@ -204,3 +204,78 @@ mod tests {
         assert_eq!(offsets(HTML), [200, 400]);
     }
 }
+
+// MARK: keeping the table on disk, and distances
+
+/// The table as tab-separated text, one station per line, for a local cache file.
+pub fn to_tsv(links: &[LinkInfo]) -> String {
+    fn tidy(s: &str) -> String {
+        s.replace(['\t', '\n', '\r'], " ")
+    }
+    fn opt<T: ToString>(v: &Option<T>) -> String {
+        v.as_ref().map(|x| x.to_string()).unwrap_or_default()
+    }
+    links
+        .iter()
+        .map(|l| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                tidy(&l.callsign), l.node_id, l.latitude, l.longitude, tidy(&l.grid), tidy(&l.place),
+                opt(&l.frequency_mhz), opt(&l.tone_hz), opt(&l.power_w), opt(&l.haat_m), tidy(&l.antenna)
+            )
+        })
+        .collect()
+}
+
+/// Read back what `to_tsv` wrote. Lines that do not fit are skipped.
+pub fn from_tsv(text: &str) -> Vec<LinkInfo> {
+    text.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 11 {
+                return None;
+            }
+            Some(LinkInfo {
+                callsign: f[0].to_string(),
+                node_id: f[1].parse().unwrap_or(0),
+                latitude: f[2].parse().ok()?,
+                longitude: f[3].parse().ok()?,
+                grid: f[4].to_string(),
+                place: f[5].to_string(),
+                frequency_mhz: f[6].parse().ok(),
+                tone_hz: f[7].parse().ok(),
+                power_w: f[8].parse().ok(),
+                haat_m: f[9].parse().ok(),
+                antenna: f[10].to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Great-circle distance in metres between two (latitude, longitude) points.
+pub fn distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (lat1, lat2) = (a.0.to_radians(), b.0.to_radians());
+    let (dlat, dlon) = ((b.0 - a.0).to_radians(), (b.1 - a.1).to_radians());
+    let h = (dlat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * 6_371_000.0 * h.sqrt().asin()
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn tsv_round_trip_and_distance() {
+        let links = vec![
+            LinkInfo { callsign: "K7DEMO-R".into(), node_id: 482113, latitude: 46.801, longitude: -116.868, grid: "DN16".into(), place: "Moscow, ID".into(), frequency_mhz: Some(146.82), tone_hz: Some(103.5), power_w: Some(50), haat_m: None, antenna: "6dB\tomni".into() },
+            LinkInfo { callsign: "W1DEMO-R".into(), node_id: 123456, latitude: 41.764, longitude: -72.685, grid: String::new(), place: "Hartford, CT".into(), frequency_mhz: None, tone_hz: None, power_w: None, haat_m: Some(300), antenna: String::new() },
+        ];
+        let back = from_tsv(&to_tsv(&links));
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].antenna, "6dB omni");
+        assert_eq!(back[1], links[1]);
+        assert_eq!(from_tsv("too\tshort\n").len(), 0);
+        let km = distance_m((46.801, -116.868), (41.764, -72.685)) / 1000.0;
+        assert!((3400.0..3600.0).contains(&km), "{km}");
+    }
+}

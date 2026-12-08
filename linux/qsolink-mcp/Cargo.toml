@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 echolink-core = { path = "../echolink-core" }
 serde_json = "1"
+ureq = "2"

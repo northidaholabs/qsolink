@@ -98,10 +98,6 @@ fn links_cache() -> PathBuf {
     dir.join("links.tsv")
 }
 
-fn opt<T: ToString>(v: &Option<T>) -> String {
-    v.as_ref().map(|x| x.to_string()).unwrap_or_default()
-}
-
 /// Cached positions and how old the cache is.
 pub fn load_links_cache() -> (Vec<LinkInfo>, Duration) {
     let path = links_cache();
@@ -110,43 +106,12 @@ pub fn load_links_cache() -> (Vec<LinkInfo>, Duration) {
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .unwrap_or(Duration::MAX);
-    let mut links = Vec::new();
-    for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 11 {
-            continue;
-        }
-        let (Ok(latitude), Ok(longitude)) = (f[2].parse(), f[3].parse()) else { continue };
-        links.push(LinkInfo {
-            callsign: f[0].to_string(),
-            node_id: f[1].parse().unwrap_or(0),
-            latitude,
-            longitude,
-            grid: f[4].to_string(),
-            place: f[5].to_string(),
-            frequency_mhz: f[6].parse().ok(),
-            tone_hz: f[7].parse().ok(),
-            power_w: f[8].parse().ok(),
-            haat_m: f[9].parse().ok(),
-            antenna: f[10].to_string(),
-        });
-    }
+    let links = linkstatus::from_tsv(&std::fs::read_to_string(&path).unwrap_or_default());
     (links, age)
 }
 
 fn save_links_cache(links: &[LinkInfo]) {
-    let tidy = |s: &str| s.replace(['\t', '\n'], " ");
-    let text: String = links
-        .iter()
-        .map(|l| {
-            format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                tidy(&l.callsign), l.node_id, l.latitude, l.longitude, tidy(&l.grid), tidy(&l.place),
-                opt(&l.frequency_mhz), opt(&l.tone_hz), opt(&l.power_w), opt(&l.haat_m), tidy(&l.antenna)
-            )
-        })
-        .collect();
-    let _ = std::fs::write(links_cache(), text);
+    let _ = std::fs::write(links_cache(), linkstatus::to_tsv(links));
 }
 
 fn http_get(url: &str) -> Result<String, String> {
@@ -198,12 +163,7 @@ pub fn geocode(text: &str) -> Option<(f64, f64)> {
 }
 
 /// Great-circle distance in metres.
-pub fn distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (lat1, lat2) = (a.0.to_radians(), b.0.to_radians());
-    let (dlat, dlon) = ((b.0 - a.0).to_radians(), (b.1 - a.1).to_radians());
-    let h = (dlat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
-    2.0 * 6_371_000.0 * h.sqrt().asin()
-}
+pub use echolink_core::linkstatus::distance_m;
 
 /// "7.9 miles" or "12.7 km", by the user's locale.
 pub fn format_distance(metres: f64) -> String {
