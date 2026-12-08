@@ -1,0 +1,11 @@
+[package]
+name = "qsolink-mcp"
+description = "MCP server for looking at EchoLink activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+echolink-core = { path = "../echolink-core" }
+serde_json = "1"

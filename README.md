@@ -52,6 +52,27 @@ Run the protocol tests with `cargo test` in `linux`. They need no GTK.
 
 `QSOLINK_DEMO=1` and `QSOLINK_DEMO=connected` work the same way as on the Mac.
 
+## Scanning for activity (MCP server)
+
+`linux/qsolink-mcp` is a small MCP server that lets an assistant such as Claude look at what is
+happening on the network. It builds on macOS and Linux and has two tools:
+
+- `scan`: which conferences, repeaters and links have stations connected right now, ranked by
+  head count, with the callsigns on each. It can be narrowed by kind, by text, or to a list of
+  stations.
+- `scan_watch`: what changed since the last time it was asked, with who joined and who left.
+
+It is read-only. It never signs in, connects or transmits, and it does not ask for your
+password. The directory only gives the station list to a network that a signed-in client is on,
+so open QSOLink first. It shows who is connected, not whether anyone is talking. The list is
+fetched at most once every 3 minutes.
+
+    cd linux
+    cargo build --release -p qsolink-mcp
+    claude mcp add qsolink -- "$PWD/target/release/qsolink-mcp"
+
+For a quick look from a terminal: `target/release/qsolink-mcp scan '{"kind":"conference"}'`.
+
 ## Using it
 
 1. Enter your callsign, name, location and EchoLink password, then Sign In.
@@ -92,6 +113,7 @@ nearest to you.
 - `Scripts/make-icon.swift` draws the icon; `Resources/AppIcon.icns` is its output.
 - `linux/echolink-core` is the same protocol as a Rust crate with no dependencies.
 - `linux/qsolink` is the GTK app.
+- `linux/qsolink-mcp` is the MCP server.
 - `testdata` holds GSM vectors that both codecs must reproduce byte for byte.
 
 How the protocol knowledge was obtained is recorded in [PROVENANCE.md](PROVENANCE.md).

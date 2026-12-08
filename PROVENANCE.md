@@ -27,6 +27,10 @@ it sample for sample on the test material. ffmpeg is used only as a test oracle 
 dependency. The Rust codec is a second implementation of the same algorithm. Both must
 reproduce the vectors in `testdata` byte for byte, encoding and decoding.
 
+**Activity in the station list.** The "In Conference NAME" text and the `[n/max]` head counts
+were read from the live station list on 7 and 8 December 2026. Only the shapes of the text were
+kept. No callsigns from that list are in this repository.
+
 **Station positions.** The table layout of the public Link Status page at echolink.org was read
 from the page as served on 7 December 2026.
 
@@ -43,6 +47,7 @@ nothing in this repository comes from it.
 | Packet layouts | Unit tests against the documented byte layouts |
 | Connect, talk, chat, hang up | Two instances exchanging real UDP on one machine |
 | Swift and Rust codecs agree | Shared vectors in `testdata`, checked by both test suites |
+| Activity scan (`scan`, `scan_watch`) | Unit tests, and a run against the live list on macOS |
 | Linux window, list and map | Run on Fedora 43 with sample stations |
 | Linux microphone, speaker and keyring | Not yet verified |
 | Directory "not logged in" reply | A captured reply from a live server |

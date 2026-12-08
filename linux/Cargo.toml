@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["echolink-core", "qsolink"]
-default-members = ["echolink-core"]
+members = ["echolink-core", "qsolink", "qsolink-mcp"]
+default-members = ["echolink-core", "qsolink-mcp"]
 
 [workspace.package]
 version = "0.1.0"

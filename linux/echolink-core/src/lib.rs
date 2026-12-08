@@ -3,6 +3,7 @@
 //! This is the Rust twin of the Swift `EchoLinkKit` in the same repository. The two are pinned
 //! together by the shared codec vectors in `testdata/`.
 
+pub mod activity;
 pub mod directory;
 pub mod gsm;
 pub mod linkstatus;

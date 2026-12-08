@@ -241,6 +241,11 @@ final class AppModel: ObservableObject {
     private func apply(_ listing: DirectoryListing) {
         stations = listing.stations.sorted { $0.callsign.localizedStandardCompare($1.callsign) == .orderedAscending }
         serverMessage = listing.message
+        // Debugging aid: QSOLINK_DUMP=<path> writes the list as received (no addresses) to a local file.
+        if let path = ProcessInfo.processInfo.environment["QSOLINK_DUMP"] {
+            let lines = stations.map { "\($0.callsign)\t\($0.description)\t\($0.status)\t\($0.time)\t\($0.nodeID)" }
+            try? lines.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        }
     }
 
     private func startRefreshing() {
