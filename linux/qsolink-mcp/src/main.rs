@@ -11,7 +11,7 @@ mod scan;
 use echolink_core::activity::summarize;
 use echolink_core::directory::{DirectoryClient, DirectoryError, Kind, Station, Status};
 use echolink_core::linkstatus::{self, LinkInfo};
-use scan::{Filter, Region, Snapshot, Sort};
+use scan::{DensitySort, Filter, Region, Snapshot, Sort};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
@@ -260,9 +260,25 @@ fn tool_scan_watch(args: &Value) -> Result<String, String> {
     Ok(text)
 }
 
+fn tool_scan_density(args: &Value) -> Result<String, String> {
+    let sort = match args["sort"].as_str().unwrap_or("count") {
+        "count" | "" => DensitySort::Count,
+        "share" => DensitySort::Share,
+        other => return Err(format!("Unknown sort \"{other}\". Use count or share.")),
+    };
+    let list = current_list()?;
+    let limit = args["limit"].as_u64().unwrap_or(15).clamp(1, 200) as usize;
+    let mut text = scan::render_density(&list.stations, &summarize(&list.stations), sort, limit, now().saturating_sub(list.taken));
+    if let Some(note) = list.note {
+        text.push_str(&format!("\n{note}\n"));
+    }
+    Ok(text)
+}
+
 fn call_tool(name: &str, args: &Value) -> Result<String, String> {
     match name {
         "scan" => tool_scan(args),
+        "scan_density" => tool_scan_density(args),
         "scan_watch" => tool_scan_watch(args),
         other => Err(format!("Unknown tool \"{other}\".")),
     }
@@ -295,6 +311,15 @@ fn tool_list() -> Value {
             "name": "scan_watch",
             "description": "Report what changed on EchoLink since the last time this was asked: stations that picked up or lost connections, and who joined or left each. With a region (place, or latitude, longitude and radius_km) it also reports local stations joining or leaving something elsewhere. The first call starts the watch; later calls compare against the previous one. Read-only. Calls less than 3 minutes apart see the same list.",
             "inputSchema": { "type": "object", "properties": watch_props },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+        },
+        {
+            "name": "scan_density",
+            "description": "Show where connection on EchoLink is concentrated right now: how many stations in each country are in a contact out of those on, and the conferences, repeaters and links they gather on, with where the members are from. Country is read from the callsign prefix, so it covers every station, not only those with a published position. Use this for the big picture, and scan for one area or one station. Read-only. The list is refreshed at most every 3 minutes.",
+            "inputSchema": { "type": "object", "properties": {
+                "sort": { "type": "string", "enum": ["count", "share"], "description": "Rank countries by stations in a contact (default), or by the share of the country's stations that are in a contact." },
+                "limit": { "type": "integer", "description": "Most countries and most gathering places to list. Default 15." }
+            } },
             "annotations": { "readOnlyHint": true, "openWorldHint": true }
         }
     ])

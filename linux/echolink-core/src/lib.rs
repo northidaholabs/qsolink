@@ -9,6 +9,7 @@ pub mod gsm;
 pub mod linkstatus;
 pub mod node;
 pub mod packets;
+pub mod prefix;
 
 /// EchoLink text is ISO 8859-1 on the wire.
 pub(crate) fn to_latin1(s: &str) -> Vec<u8> {

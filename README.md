@@ -64,6 +64,7 @@ happening on the network. It builds on macOS and Linux and has two tools:
   A region scan covers links and repeaters, since only they publish a position. It also lists
   local stations that are themselves in a contact, with frequency, tone and distance.
 - `scan_watch`: what changed since the last time it was asked, with who joined and who left.
+- `scan_density`: where connection is concentrated right now. Counts the stations in a contact by country, read from the callsign prefix, and lists the conferences and links they gather on.
 
 It is read-only. It never signs in, connects or transmits, and it does not ask for your
 password. The directory only gives the station list to a network that a signed-in client is on,

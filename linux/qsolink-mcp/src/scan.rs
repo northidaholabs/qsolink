@@ -3,6 +3,7 @@
 use echolink_core::activity::{connected_to, Activity, Summary, Target};
 use echolink_core::directory::{Kind, Station};
 use echolink_core::linkstatus::{distance_m, LinkInfo};
+use echolink_core::prefix::country;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A part of the world, by distance from a point, by place name, or both. Only links and
@@ -258,6 +259,96 @@ pub fn render_scan(stations: &[Station], summary: &Summary, filter: &Filter, min
     out
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DensitySort {
+    /// Most stations in a contact first.
+    #[default]
+    Count,
+    /// Largest share of the country's stations in a contact first.
+    Share,
+}
+
+/// A country needs this many stations on before its share is worth ranking.
+const SHARE_FLOOR: usize = 20;
+
+fn country_tally<'a>(callsigns: impl Iterator<Item = &'a str>) -> Vec<(&'static str, usize)> {
+    let mut tally: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for callsign in callsigns {
+        if let Some(name) = country(callsign) {
+            *tally.entry(name).or_default() += 1;
+        }
+    }
+    let mut out: Vec<_> = tally.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    out
+}
+
+/// Where connection is concentrated: by the country of each connected station's callsign, and
+/// by the stations they gather on.
+pub fn render_density(stations: &[Station], summary: &Summary, sort: DensitySort, limit: usize, age: u64) -> String {
+    let people: Vec<&Station> = stations.iter().filter(|s| s.kind() != Kind::Conference).collect();
+    let connected: Vec<&Station> = people.iter().copied().filter(|s| connected_to(&s.description).is_some()).collect();
+    let mut out = format!("Station list from {}: {} stations on, {} of them in a contact.\n", age_words(age), stations.len(), connected.len());
+    if connected.is_empty() {
+        out.push_str("Nobody is connected to anything right now.\n");
+        return out;
+    }
+
+    let on: HashMap<&str, usize> = country_tally(people.iter().map(|s| s.callsign.as_str())).into_iter().collect();
+    let mut rows: Vec<(&str, usize, usize)> = country_tally(connected.iter().map(|s| s.callsign.as_str())).into_iter().map(|(name, n)| (name, n, on[name])).collect();
+    let share = |r: &(&str, usize, usize)| r.1 as f64 / r.2 as f64;
+    if sort == DensitySort::Share {
+        rows.retain(|r| r.2 >= SHARE_FLOOR);
+        rows.sort_by(|a, b| share(b).total_cmp(&share(a)).then(b.1.cmp(&a.1)));
+    }
+    out.push_str(match sort {
+        DensitySort::Count => "\nBy country of callsign, in a contact of those on:\n",
+        DensitySort::Share => "\nBy country of callsign, largest share in a contact (countries with 20 or more stations on):\n",
+    });
+    for row in rows.iter().take(limit) {
+        out.push_str(&format!("  {} of {} ({:.0}%)  {}\n", row.1, row.2, share(row) * 100.0, row.0));
+    }
+    if rows.len() > limit {
+        out.push_str(&format!("  {} more countries not shown.\n", rows.len() - limit));
+    }
+    let unplaced = connected.iter().filter(|s| country(&s.callsign).is_none()).count();
+    if unplaced > 0 {
+        out.push_str(&format!("  {unplaced} more have a prefix that does not name a country.\n"));
+    }
+
+    // The stations people gather on, by the members the list shows, with where those members are from.
+    let mut rooms: Vec<&Activity> = summary.active.iter().filter(|a| a.members.len() >= 2).collect();
+    rooms.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then_with(|| a.station.callsign.cmp(&b.station.callsign)));
+    if !rooms.is_empty() {
+        out.push_str("\nWhere they gather (stations listed as connected):\n");
+        for room in rooms.iter().take(limit) {
+            let from: Vec<String> = country_tally(room.members.iter().map(String::as_str)).into_iter().take(3).map(|(name, n)| format!("{name} {n}")).collect();
+            let title = match published_title(&room.station.description) {
+                title if title.is_empty() => String::new(),
+                title => format!("  {title}"),
+            };
+            out.push_str(&format!("  {}  {}{title}\n      {}\n", room.members.len(), room.station.callsign, from.join(", ")));
+        }
+        if rooms.len() > limit {
+            out.push_str(&format!("  {} more not shown.\n", rooms.len() - limit));
+        }
+    }
+    out.push_str("\nCountry is where the callsign was issued, not where the station sits.\n");
+    out
+}
+
+/// A station's description without the head count on the end.
+fn published_title(description: &str) -> &str {
+    let text = description.trim();
+    if connected_to(text).is_some() {
+        return "";
+    }
+    match (text.ends_with(']'), text.rfind('[')) {
+        (true, Some(open)) => text[..open].trim_end(),
+        _ => text,
+    }
+}
+
 /// Who was on each occupied station at one moment.
 pub type Snapshot = BTreeMap<String, (u32, BTreeSet<String>)>;
 
@@ -436,6 +527,32 @@ mod tests {
         let idaho = Filter { region: Some(Region { place: Some("ID".into()), ..region() }), ..Filter::default() };
         let text = render_changes(&all, &after, &idaho, 20, 300);
         assert!(text.contains("*DEMO*") && text.contains("joined: W7DEMO-R") && !text.contains("N7DEMO-L"), "{text}");
+    }
+
+    #[test]
+    fn density_groups_by_country_and_room() {
+        let stations = listing(&[
+            ("TA1DEMO-L", "In Conference *DEMO*"),
+            ("TA3DEMO-R", "In Conference *DEMO*"),
+            ("JA1DEMO-L", "In Conference *DEMO*"),
+            ("TA4DEMO", "Izmir"),
+            ("N0CALL", "In Conference K7DEMO-R"),
+            ("VP9DEMO", "In Conference IRLP 9208"),
+        ]);
+        let summary = summarize(&stations);
+        let text = render_density(&stations, &summary, DensitySort::Count, 10, 0);
+        assert!(text.contains("9 stations on, 5 of them in a contact"), "{text}");
+        assert!(text.contains("2 of 3 (67%)  Türkiye"), "{text}");
+        assert!(text.contains("1 of 3 (33%)  United States"), "{text}");
+        assert!(text.find("Türkiye").unwrap() < text.find("Japan").unwrap());
+        assert!(text.contains("1 more have a prefix that does not name a country"));
+        assert!(text.contains("3  *DEMO*  Sample conference\n      Türkiye 2, Japan 1"), "{text}");
+        assert!(!text.contains("  1  K7DEMO-R"));
+
+        // Ranked by share, small countries drop out.
+        let text = render_density(&stations, &summary, DensitySort::Share, 10, 0);
+        assert!(!text.contains("(67%)"), "{text}");
+        assert!(text.contains("20 or more stations on"));
     }
 
     #[test]
