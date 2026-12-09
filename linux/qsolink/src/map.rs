@@ -18,8 +18,25 @@ pub struct Mapped {
     pub link: LinkInfo,
 }
 
-/// Pins closer together than this many pixels are drawn as one numbered cluster.
+/// Pins closer together than about this many pixels are drawn as one numbered cluster.
 const CELL: f64 = 64.0;
+
+/// Pins are kept this far past the edge of the map, so one does not vanish while half of it
+/// still shows.
+const MARGIN: f64 = 48.0;
+
+/// Where a position falls on a grid fixed to the map (not the screen) at a whole zoom level.
+/// Clusters made this way hold together while the map is dragged.
+fn grid_cell(lat: f64, lon: f64, zoom: f64) -> (i64, i64) {
+    let world = 256.0 * 2f64.powf(zoom.round());
+    let x = (lon + 180.0) / 360.0 * world;
+    let phi = lat.clamp(-85.0, 85.0).to_radians();
+    let y = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0 * world;
+    ((x / CELL).floor() as i64, (y / CELL).floor() as i64)
+}
+
+/// What the pin layer is showing: which stations, grouped how, and which is selected.
+type Drawn = (u64, Option<String>, Vec<((i64, i64), Vec<usize>)>);
 
 pub struct MapPane {
     pub root: gtk::Box,
@@ -37,6 +54,10 @@ pub struct MapPane {
     selected: RefCell<Option<String>>,
     centered: Cell<bool>,
     pending: Cell<bool>,
+    /// Counts changes to `items`, so a redraw can tell whether its pins are still right.
+    version: Cell<u64>,
+    drawn_pins: RefCell<Option<Drawn>>,
+    drawn_summary: RefCell<Option<(u64, Vec<usize>)>>,
     on_select: RefCell<Option<Box<dyn Fn(String)>>>,
 }
 
@@ -81,7 +102,11 @@ impl MapPane {
             .margin_bottom(28)
             .css_classes(["osd", "circular"])
             .build();
-        let overlay = gtk::Overlay::builder().child(&simple).vexpand(true).build();
+        // The map sits on a blank layer that is only there to say when the size changes. It is
+        // underneath, so it never gets in the way of clicks.
+        let sizer = gtk::DrawingArea::builder().vexpand(true).hexpand(true).build();
+        let overlay = gtk::Overlay::builder().child(&sizer).vexpand(true).build();
+        overlay.add_overlay(&simple);
         overlay.add_overlay(&banner);
         overlay.add_overlay(&toggle);
 
@@ -132,10 +157,13 @@ impl MapPane {
             selected: RefCell::new(None),
             centered: Cell::new(false),
             pending: Cell::new(false),
+            version: Cell::new(0),
+            drawn_pins: RefCell::new(None),
+            drawn_summary: RefCell::new(None),
             on_select: RefCell::new(None),
         });
 
-        // Redraw pins and the summary whenever the view moves or the map changes size.
+        // Redraw pins and the summary whenever the view moves.
         for property in ["latitude", "longitude", "zoom-level"] {
             let weak = Rc::downgrade(&pane);
             pane.viewport.connect_notify_local(Some(property), move |_, _| {
@@ -146,6 +174,13 @@ impl MapPane {
         }
         let weak = Rc::downgrade(&pane);
         pane.simple.connect_map(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.schedule();
+            }
+        });
+        // The first size arrives after the map is shown, so this is also what draws the first pins.
+        let weak = Rc::downgrade(&pane);
+        sizer.connect_resize(move |_, _, _| {
             if let Some(p) = weak.upgrade() {
                 p.schedule();
             }
@@ -164,6 +199,7 @@ impl MapPane {
 
     pub fn set_items(self: &Rc<Self>, items: Vec<Mapped>) {
         *self.items.borrow_mut() = items;
+        self.version.set(self.version.get() + 1);
         self.schedule();
     }
 
@@ -187,6 +223,7 @@ impl MapPane {
     /// The user's own position: a marker, and the first view (about 50 miles around it).
     pub fn set_home(self: &Rc<Self>, home: Option<(f64, f64)>) {
         self.home.set(home);
+        self.version.set(self.version.get() + 1);
         self.home_layer.remove_all();
         if let Some((lat, lon)) = home {
             let pin = gtk::Image::builder().icon_name("go-home-symbolic").css_classes(["station-pin", "pin-home"]).tooltip_text("You").build();
@@ -195,7 +232,8 @@ impl MapPane {
             marker.set_child(Some(&pin));
             self.home_layer.add_marker(&marker);
             if !self.centered.replace(true) {
-                self.viewport.set_zoom_level(8.6);
+                // A whole zoom level, so the tiles are drawn at their own size and stay sharp.
+                self.viewport.set_zoom_level(9.0);
                 if let Some(map) = self.simple.map() {
                     map.center_on(lat, lon);
                 }
@@ -239,52 +277,69 @@ impl MapPane {
         let items = self.items.borrow();
         let selected = self.selected.borrow().clone();
 
-        // Which stations are in view, and where on screen.
-        let mut in_view: Vec<(usize, f64, f64)> = Vec::new();
+        // Which stations are in view, and which are near enough to the edge to keep a pin.
+        let mut in_view: Vec<usize> = Vec::new();
+        let mut pinned: Vec<usize> = Vec::new();
         for (i, m) in items.iter().enumerate() {
             let (x, y) = self.project(m.link.latitude, m.link.longitude);
-            if x >= 0.0 && y >= 0.0 && x <= w && y <= h {
-                in_view.push((i, x, y));
+            if x >= -MARGIN && y >= -MARGIN && x <= w + MARGIN && y <= h + MARGIN {
+                pinned.push(i);
+                if x >= 0.0 && y >= 0.0 && x <= w && y <= h {
+                    in_view.push(i);
+                }
             }
         }
 
-        // Pins, clustered on a screen grid.
+        // Pins, clustered on a grid fixed to the map. Markers follow the map on their own, so
+        // they are only rebuilt when the stations, the grouping or the selection change.
+        let zoom = self.viewport.zoom_level();
         let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-        for &(i, x, y) in &in_view {
-            cells.entry(((x / CELL) as i64, (y / CELL) as i64)).or_default().push(i);
+        for &i in &pinned {
+            cells.entry(grid_cell(items[i].link.latitude, items[i].link.longitude, zoom)).or_default().push(i);
         }
-        self.pins.remove_all();
-        for members in cells.values() {
-            let marker = shumate::Marker::new();
-            if let [only] = members[..] {
-                let m = &items[only];
-                marker.set_location(m.link.latitude, m.link.longitude);
-                marker.set_child(Some(&self.station_pin(m, selected.as_deref() == Some(m.station.callsign.as_str()))));
-            } else {
-                let n = members.len() as f64;
-                let lat = members.iter().map(|&i| items[i].link.latitude).sum::<f64>() / n;
-                let lon = members.iter().map(|&i| items[i].link.longitude).sum::<f64>() / n;
-                marker.set_location(lat, lon);
-                let button = gtk::Button::builder()
-                    .label(members.len().to_string())
-                    .tooltip_text("Zoom in")
-                    .css_classes(["station-pin", "pin-cluster"])
-                    .build();
-                let weak = Rc::downgrade(self);
-                button.connect_clicked(move |_| {
-                    if let Some(p) = weak.upgrade() {
-                        if let Some(map) = p.simple.map() {
-                            map.go_to_full(lat, lon, (p.viewport.zoom_level() + 2.0).min(17.0));
+        let mut groups: Vec<((i64, i64), Vec<usize>)> = cells.into_iter().collect();
+        groups.sort();
+        let drawing: Drawn = (self.version.get(), selected.clone(), groups);
+        if self.drawn_pins.borrow().as_ref() != Some(&drawing) {
+            self.pins.remove_all();
+            for (_, members) in &drawing.2 {
+                let marker = shumate::Marker::new();
+                if let [only] = members[..] {
+                    let m = &items[only];
+                    marker.set_location(m.link.latitude, m.link.longitude);
+                    marker.set_child(Some(&self.station_pin(m, selected.as_deref() == Some(m.station.callsign.as_str()))));
+                } else {
+                    let n = members.len() as f64;
+                    let lat = members.iter().map(|&i| items[i].link.latitude).sum::<f64>() / n;
+                    let lon = members.iter().map(|&i| items[i].link.longitude).sum::<f64>() / n;
+                    marker.set_location(lat, lon);
+                    let button = gtk::Button::builder()
+                        .label(members.len().to_string())
+                        .tooltip_text("Zoom in")
+                        .css_classes(["station-pin", "pin-cluster"])
+                        .build();
+                    let weak = Rc::downgrade(self);
+                    button.connect_clicked(move |_| {
+                        if let Some(p) = weak.upgrade() {
+                            if let Some(map) = p.simple.map() {
+                                map.go_to_full(lat, lon, (p.viewport.zoom_level().round() + 2.0).min(17.0));
+                            }
                         }
-                    }
-                });
-                marker.set_child(Some(&button));
+                    });
+                    marker.set_child(Some(&button));
+                }
+                self.pins.add_marker(&marker);
             }
-            self.pins.add_marker(&marker);
+            *self.drawn_pins.borrow_mut() = Some(drawing);
         }
 
         // Summary of what is in view.
-        let visible: Vec<&Mapped> = in_view.iter().map(|&(i, _, _)| &items[i]).collect();
+        let showing = (self.version.get(), in_view.clone());
+        if self.drawn_summary.borrow().as_ref() == Some(&showing) {
+            return;
+        }
+        *self.drawn_summary.borrow_mut() = Some(showing);
+        let visible: Vec<&Mapped> = in_view.iter().map(|&i| &items[i]).collect();
         let count = |f: &dyn Fn(&&Mapped) -> bool| visible.iter().copied().filter(|m| f(m)).count().to_string();
         self.figures[0].set_label(&visible.len().to_string());
         self.figures[1].set_label(&count(&|m| m.station.kind() == Kind::Repeater));
